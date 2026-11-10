@@ -232,7 +232,7 @@ export default function IntelligenceSection() {
                 className="flex min-h-[44px] w-full items-center justify-between gap-2 px-3.5 py-2 text-left"
               >
                 <span className="flex items-center gap-2 text-sm font-medium text-brand-800 dark:text-brand-200">
-                  <CheckGlyph /> What's going well ({report.positives.length})
+                  <CheckGlyph /> What&apos;s going well ({report.positives.length})
                 </span>
                 <ChevronGlyph open={positivesOpen} />
               </button>
@@ -882,7 +882,7 @@ function SurveySheet({
         <div className="sticky bottom-0 border-t border-neutral-100 bg-white px-4 py-3 dark:border-neutral-900 dark:bg-neutral-950">
           <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
             <p className="text-xs text-neutral-500 dark:text-neutral-400">
-              Skip anything you're not sure about - partial answers still help.
+              Skip anything you&apos;re not sure about - partial answers still help.
             </p>
             <div className="flex items-center gap-3">
               {saveError && <p role="alert" className="text-xs text-red-600 dark:text-red-400">{saveError}</p>}
