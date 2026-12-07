@@ -1,0 +1,1133 @@
+diff --git a/apps/web/src/app/api/intelligence/route.ts b/apps/web/src/app/api/intelligence/route.ts
+index f4b6b7c..f16de88 100644
+--- a/apps/web/src/app/api/intelligence/route.ts
++++ b/apps/web/src/app/api/intelligence/route.ts
+@@ -169,7 +169,7 @@ export async function GET() {
+         kcal: e.kcal,
+         carbsG: e.carbsG,
+         proteinG: e.proteinG,
+-        fiberG: null,
++        fiberG: undefined,
+         loggedAt: e.loggedAt.toISOString(),
+       })),
+       activity: activity.map((a) => ({ type: a.type, durationMin: a.durationMin, at: a.at.toISOString() })),
+diff --git a/apps/web/src/app/api/intelligence/survey/route.ts b/apps/web/src/app/api/intelligence/survey/route.ts
+index ea51dba..536bbc8 100644
+--- a/apps/web/src/app/api/intelligence/survey/route.ts
++++ b/apps/web/src/app/api/intelligence/survey/route.ts
+@@ -19,7 +19,7 @@ const SLEEPQ = ['good', 'disturbed', 'poor'] as const;
+ const MENOPAUSE = ['pre', 'peri', 'post', 'na'] as const;
+ const GOAL = ['sugar', 'weight', 'cholesterol', 'energy', 'fitness'] as const;
+ 
+-function inEnum<T extends readonly string[]>(v: unknown, list: T): v | undefined {
++function inEnum<T extends readonly string[]>(v: unknown, list: T): T[number] | undefined {
+   return typeof v === 'string' && (list as readonly string[]).includes(v) ? (v as T[number]) : undefined;
+ }
+ 
+@@ -35,7 +35,7 @@ function strListIn(v: unknown, vocab: readonly string[]): string[] | undefined {
+ }
+ 
+ /** Whitelist-validate an arbitrary payload down to a safe SurveyAnswers. */
+-export function sanitizeSurveyAnswers(payload: unknown): SurveyAnswers {
++function sanitizeSurveyAnswers(payload: unknown): SurveyAnswers {
+   const p = (payload ?? {}) as Record<string, unknown>;
+   const out: SurveyAnswers = {};
+   const diet = inEnum(p.dietPattern, DIET);
+diff --git a/apps/web/src/app/api/today-outlook/route.ts b/apps/web/src/app/api/today-outlook/route.ts
+new file mode 100644
+index 0000000..48eb73d
+--- /dev/null
++++ b/apps/web/src/app/api/today-outlook/route.ts
+@@ -0,0 +1,133 @@
++// P9-b (today outlook): GET /api/today-outlook
++// Returns the RAW inputs for the intraday glucose estimate — today's meals
++// (clustered from food entries), today's activities, last night's sleep, the
++// latest reading, the profile and the learned/prior sensitivity. The curve
++// itself is computed client-side by the pure engine so the "+15 min walk"
++// what-if re-renders instantly with zero extra requests.
++import { NextResponse } from 'next/server';
++import { getServerSession } from 'next-auth';
++import { authOptions } from '@/lib/auth';
++import { prisma } from '@/lib/prisma';
++import { priorSensitivity, type UserProfile } from '@mi/engine';
++import { istDayBounds } from '@/lib/dashboard-stamp';
++
++export const dynamic = 'force-dynamic';
++
++/** Consecutive entries closer than this belong to one meal (same rule as /log Repeat mode). */
++const CLUSTER_GAP_MS = 30 * 60_000;
++
++interface MealRow {
++  name: string;
++  at: number;
++  carbsG: number;
++  gi: number;
++}
++
++interface ActivityRow {
++  type: string;
++  at: number;
++  minutes: number;
++}
++
++export async function GET() {
++  const session = await getServerSession(authOptions);
++  if (!session?.user?.id) {
++    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
++  }
++
++  const now = Date.now();
++  const day = istDayBounds(now);
++
++  const [user, entries, activities, sleep, reading] = await Promise.all([
++    prisma.user.findUnique({
++      where: { id: session.user.id },
++      include: { learnedModel: { select: { sensitivityMgDlPerGCarb: true, isPrior: true } } },
++    }),
++    prisma.foodEntry.findMany({
++      where: { userId: session.user.id, loggedAt: { gte: new Date(day.start), lte: new Date(day.end) } },
++      include: { food: { select: { name: true, gi: true } } },
++      orderBy: { loggedAt: 'asc' },
++    }),
++    prisma.activityEntry.findMany({
++      where: { userId: session.user.id, at: { gte: new Date(day.start) } },
++      orderBy: { at: 'asc' },
++    }),
++    prisma.sleepEntry.findFirst({
++      where: { userId: session.user.id, wokeAt: { gte: new Date(now - 36 * 3_600_000) } },
++      orderBy: { wokeAt: 'desc' },
++    }),
++    prisma.glucoseReading.findFirst({
++      where: { userId: session.user.id, takenAt: { gte: new Date(day.start) } },
++      orderBy: { takenAt: 'desc' },
++    }),
++  ]);
++
++  if (!user) return NextResponse.json({ error: 'User not found' }, { status: 404 });
++
++  const profile: UserProfile = {
++    age: user.age ?? 40,
++    gender: (user.gender as UserProfile['gender']) || 'other',
++    heightCm: user.heightCm ?? 170,
++    weightKg: user.weightKg ?? 70,
++    activityLevel: (user.activityLevel as UserProfile['activityLevel']) || 'light',
++    region: (user.region as UserProfile['region']) || 'global',
++  };
++  if (user.hba1c != null) profile.hba1c = user.hba1c;
++  if (user.fastingGlucose != null) profile.fastingGlucose = user.fastingGlucose;
++  if (user.hba1c != null) profile.diabetic = user.hba1c >= 6.5;
++
++  // Cluster the day's entries into meals (gap rule, same as Repeat mode),
++  // then collapse each meal to one row: summed carbs + a carb-weighted GI.
++  const meals: MealRow[] = [];
++  let cluster: { name: string; at: number; carbsG: number; giWeighted: number }[] = [];
++  const flush = () => {
++    if (cluster.length === 0) return;
++    const carbsG = cluster.reduce((s, c) => s + c.carbsG, 0);
++    const gi = carbsG > 0 ? cluster.reduce((s, c) => s + c.giWeighted * c.carbsG, 0) / carbsG : 55;
++    const names = cluster.map((c) => c.name);
++    meals.push({
++      name:
++        names.length <= 2
++          ? names.join(' + ')
++          : `${names[0]} + ${names[1]} +${names.length - 2} more`,
++      at: cluster[0]!.at,
++      carbsG: Math.round(carbsG * 10) / 10,
++      gi: Math.round(gi),
++    });
++    cluster = [];
++  };
++  for (const e of entries) {
++    const at = e.loggedAt.getTime();
++    const last = cluster[cluster.length - 1];
++    if (last && at - last.at > CLUSTER_GAP_MS) flush();
++    cluster.push({
++      name: e.food.name,
++      at,
++      carbsG: e.carbsG,
++      giWeighted: e.food.gi > 0 ? e.food.gi : 55,
++    });
++  }
++  flush();
++
++  const sensitivity = user.learnedModel?.sensitivityMgDlPerGCarb ?? priorSensitivity(profile);
++  const isPrior = user.learnedModel?.isPrior ?? true;
++
++  return NextResponse.json({
++    profile: {
++      fastingGlucose: profile.fastingGlucose ?? null,
++      diabetic: profile.diabetic ?? null,
++    },
++    sensitivity,
++    isPrior,
++    meals,
++    activities: activities.map((a): ActivityRow => ({
++      type: a.type,
++      at: a.at.getTime(),
++      minutes: a.durationMin,
++    })),
++    sleepHoursPrior: sleep?.hours ?? null,
++    latestReading: reading ? { at: reading.takenAt.getTime(), value: reading.value } : null,
++    now,
++    dayStart: day.start,
++  });
++}
+diff --git a/apps/web/src/app/dashboard/page.tsx b/apps/web/src/app/dashboard/page.tsx
+index e6c6c13..6978520 100644
+--- a/apps/web/src/app/dashboard/page.tsx
++++ b/apps/web/src/app/dashboard/page.tsx
+@@ -12,6 +12,7 @@ import WhyHighCard from '@/components/dashboard/WhyHighCard';
+ import MetabolicTimeline from '@/components/dashboard/MetabolicTimeline';
+ import SuggestionsCard from '@/components/dashboard/SuggestionsCard';
+ import { WeightForecastChart } from '@/components/dashboard/Charts';
++import TodayOutlookCard from '@/components/dashboard/TodayOutlookCard';
+ import { REGION_LABELS } from '@mi/food-db';
+ import { getPendingCheckIns } from '@/lib/pairing';
+ import CheckInCard from '@/components/CheckInCard';
+@@ -85,6 +86,12 @@ export default async function DashboardPage() {
+ 
+         <QuickAdd />
+ 
++        {/* P9-b: today's outlook — the prediction dashboard card. Meals, walks,
++            exercise, sleep and the latest reading become one expected RANGE
++            for the rest of the day, with the drivers named and a suggested
++            moment to confirm with a reading. Estimate, never a measurement. */}
++        <TodayOutlookCard />
++
+         {/* Six metric cards (dashboard revamp item 2): every "usual" is the
+             user's own history, every card carries its source/updated stamp. */}
+         <MetricCardsRow cards={metricCards} now={Date.now()} />
+diff --git a/apps/web/src/app/predict/page.tsx b/apps/web/src/app/predict/page.tsx
+index 1221aef..25059bf 100644
+--- a/apps/web/src/app/predict/page.tsx
++++ b/apps/web/src/app/predict/page.tsx
+@@ -4,6 +4,7 @@ import { authOptions } from '@/lib/auth';
+ import { loadDashboardData } from '@/lib/engine-service';
+ import AppShell from '@/components/AppShell';
+ import { ForecastChart } from '@/components/dashboard/Charts';
++import TodayOutlookCard from '@/components/dashboard/TodayOutlookCard';
+ 
+ export default async function PredictPage() {
+   const session = await getServerSession(authOptions);
+@@ -23,6 +24,12 @@ export default async function PredictPage() {
+         <h1 className="text-2xl font-semibold tracking-tight">Prediction Engine</h1>
+         <p className="mt-1 text-sm text-amber-600">⚠️ Educational forecasts, not medical predictions.</p>
+ 
++        {/* P9-b: the intraday half of the page — today's expected range from
++            meals + movement, before the 30-day trend charts below. */}
++        <div className="mt-4">
++          <TodayOutlookCard />
++        </div>
++
+         <div className="mt-4 grid gap-4 lg:grid-cols-2">
+           <div className="rounded-2xl border border-neutral-200 p-5 dark:border-neutral-800">
+             <h2 className="text-sm font-semibold">30-day weight forecast</h2>
+diff --git a/apps/web/src/components/dashboard/IntelligenceSection.tsx b/apps/web/src/components/dashboard/IntelligenceSection.tsx
+index aaad5bc..9ae8472 100644
+--- a/apps/web/src/components/dashboard/IntelligenceSection.tsx
++++ b/apps/web/src/components/dashboard/IntelligenceSection.tsx
+@@ -232,7 +232,7 @@ export default function IntelligenceSection() {
+                 className="flex min-h-[44px] w-full items-center justify-between gap-2 px-3.5 py-2 text-left"
+               >
+                 <span className="flex items-center gap-2 text-sm font-medium text-brand-800 dark:text-brand-200">
+-                  <CheckGlyph /> What's going well ({report.positives.length})
++                  <CheckGlyph /> What&apos;s going well ({report.positives.length})
+                 </span>
+                 <ChevronGlyph open={positivesOpen} />
+               </button>
+@@ -882,7 +882,7 @@ function SurveySheet({
+         <div className="sticky bottom-0 border-t border-neutral-100 bg-white px-4 py-3 dark:border-neutral-900 dark:bg-neutral-950">
+           <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+             <p className="text-xs text-neutral-500 dark:text-neutral-400">
+-              Skip anything you're not sure about - partial answers still help.
++              Skip anything you&apos;re not sure about - partial answers still help.
+             </p>
+             <div className="flex items-center gap-3">
+               {saveError && <p role="alert" className="text-xs text-red-600 dark:text-red-400">{saveError}</p>}
+diff --git a/apps/web/src/components/dashboard/TodayOutlookCard.tsx b/apps/web/src/components/dashboard/TodayOutlookCard.tsx
+new file mode 100644
+index 0000000..b968c85
+--- /dev/null
++++ b/apps/web/src/components/dashboard/TodayOutlookCard.tsx
+@@ -0,0 +1,360 @@
++'use client';
++
++// P9-b (today outlook): "Today's glucose outlook".
++// A prediction dashboard card: given today's meals, walks/exercise, sleep and
++// the latest reading, the pure engine estimates the glucose RANGE for the rest
++// of the day (band = uncertainty), names the drivers in plain words, suggests
++// the single best moment to confirm with a reading, and offers a "+15 min
++// walk now" what-if that re-renders instantly (curve is computed locally).
++//
++// Honesty rules (same as everywhere in this app):
++//  - it always says "estimate", never "prediction of your sugar";
++//  - the band and the confidence level (low/medium/high) are always visible;
++//  - the anchor reading is shown as a dot, not hidden inside the model.
++
++import { useCallback, useEffect, useMemo, useState } from 'react';
++import Link from 'next/link';
++import {
++  Area, ComposedChart, Line, ReferenceArea, ReferenceLine,
++  ResponsiveContainer, Tooltip, XAxis, YAxis,
++} from 'recharts';
++import { buildTodayOutlook, type TodayOutlook } from '@mi/engine';
++
++interface OutlookInputs {
++  profile: { fastingGlucose: number | null; diabetic: boolean | null };
++  sensitivity: number;
++  isPrior: boolean;
++  meals: { name: string; at: number; carbsG: number; gi: number }[];
++  activities: { type: string; at: number; minutes: number }[];
++  sleepHoursPrior: number | null;
++  latestReading: { at: number; value: number } | null;
++  now: number;
++  dayStart: number;
++}
++
++const HOUR_MS = 3_600_000;
++
++function istClock(t: number): string {
++  return new Intl.DateTimeFormat('en-IN', {
++    timeZone: 'Asia/Kolkata', hour: 'numeric', minute: '2-digit', hour12: true,
++  }).format(new Date(t));
++}
++
++function istAxisHour(t: number): string {
++  return new Intl.DateTimeFormat('en-IN', {
++    timeZone: 'Asia/Kolkata', hour: 'numeric', hour12: true,
++  }).format(new Date(t));
++}
++
++function activityLabel(type: string): string {
++  const t = type.toLowerCase();
++  if (t === 'walk') return 'Walk';
++  if (t === 'strength' || t === 'gym') return 'Exercise';
++  if (t === 'yoga') return 'Yoga';
++  if (t === 'run') return 'Run';
++  if (t === 'cycle') return 'Cycling';
++  if (t === 'swim') return 'Swim';
++  return type ? type[0]!.toUpperCase() + type.slice(1) : 'Activity';
++}
++
++export default function TodayOutlookCard() {
++  const [inputs, setInputs] = useState<OutlookInputs | null>(null);
++  const [failed, setFailed] = useState(false);
++  const [extraWalk, setExtraWalk] = useState(false);
++
++  const load = useCallback(() => {
++    fetch('/api/today-outlook')
++      .then((r) => (r.ok ? r.json() : Promise.reject(new Error('failed'))))
++      .then((d: OutlookInputs) => {
++        if (d && typeof d.now === 'number') {
++          setInputs(d);
++          setFailed(false);
++        }
++      })
++      .catch(() => setFailed(true));
++  }, []);
++
++  useEffect(() => {
++    load();
++    // /log saves dispatch 'meals-updated' on the same tab; QuickAdd uses
++    // router.refresh(), so refetch when the tab becomes visible again.
++    window.addEventListener('meals-updated', load);
++    const onVisible = () => {
++      if (document.visibilityState === 'visible') load();
++    };
++    document.addEventListener('visibilitychange', onVisible);
++    return () => {
++      window.removeEventListener('meals-updated', load);
++      document.removeEventListener('visibilitychange', onVisible);
++    };
++  }, [load]);
++
++  const base = useMemo(() => {
++    if (!inputs) return null;
++    return buildTodayOutlook({
++      profile: {
++        age: 40,
++        gender: 'other',
++        heightCm: 170,
++        weightKg: 70,
++        activityLevel: 'light',
++        region: 'global',
++        fastingGlucose: inputs.profile.fastingGlucose ?? undefined,
++        diabetic: inputs.profile.diabetic ?? undefined,
++      },
++      sensitivity: inputs.sensitivity,
++      isPrior: inputs.isPrior,
++      meals: inputs.meals,
++      activities: inputs.activities,
++      sleepHoursPrior: inputs.sleepHoursPrior ?? undefined,
++      latestReading: inputs.latestReading,
++      now: inputs.now,
++      dayStart: inputs.dayStart,
++      extraWalkMin: 0,
++    });
++  }, [inputs]);
++
++  const whatIf = useMemo(() => {
++    if (!inputs) return null;
++    return buildTodayOutlook({
++      profile: {
++        age: 40,
++        gender: 'other',
++        heightCm: 170,
++        weightKg: 70,
++        activityLevel: 'light',
++        region: 'global',
++        fastingGlucose: inputs.profile.fastingGlucose ?? undefined,
++        diabetic: inputs.profile.diabetic ?? undefined,
++      },
++      sensitivity: inputs.sensitivity,
++      isPrior: inputs.isPrior,
++      meals: inputs.meals,
++      activities: inputs.activities,
++      sleepHoursPrior: inputs.sleepHoursPrior ?? undefined,
++      latestReading: inputs.latestReading,
++      now: inputs.now,
++      dayStart: inputs.dayStart,
++      extraWalkMin: 15,
++    });
++  }, [inputs]);
++
++  if (failed) return null;
++  if (!inputs || !base) {
++    return (
++      <section className="mt-4 rounded-2xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950">
++        <h2 className="text-sm font-semibold">Today&apos;s glucose outlook</h2>
++        <p className="mt-1 text-sm text-neutral-500">Loading today&apos;s meals and activity…</p>
++      </section>
++    );
++  }
++
++  const rows = base.points.map((p) => ({
++    t: p.t,
++    mid: p.mid,
++    band: [p.low, p.high] as [number, number],
++    reading:
++      inputs.latestReading && Math.abs(p.t - inputs.latestReading.at) < 8 * 60_000
++        ? inputs.latestReading.value
++        : undefined,
++    whatIfMid: whatIf?.points.find((w) => w.t === p.t)?.mid,
++  }));
++
++  const axisStart = base.points[0]!.t;
++  const axisEnd = base.points[base.points.length - 1]!.t;
++  const hourTicks: number[] = [];
++  for (let t = axisStart; t <= axisEnd; t += 2 * HOUR_MS) hourTicks.push(t);
++
++  const totalActivityMin = inputs.activities.reduce((s, a) => s + a.minutes, 0);
++  const range = base.next2h;
++  const wiRange = whatIf?.next2h;
++  const walkDelta =
++    wiRange && range ? Math.round(((wiRange.low + wiRange.high) - (range.low + range.high)) / 2) : 0;
++
++  const summary = buildSummary(inputs, base, totalActivityMin);
++  const conf = base.confidence;
++
++  return (
++    <section className="mt-4 rounded-2xl border border-neutral-200 bg-white p-5 dark:border-neutral-800 dark:bg-neutral-950">
++      <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
++        <div>
++          <h2 className="text-base font-semibold">Today&apos;s glucose outlook</h2>
++          <p className="text-xs text-neutral-500">
++            an estimate from your meals, movement, sleep{base.anchored ? ' and latest reading' : ''} — not a measurement
++          </p>
++        </div>
++        <span
++          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
++            conf === 'high'
++              ? 'bg-brand-100 text-brand-700 dark:bg-brand-900/40 dark:text-brand-300'
++              : conf === 'medium'
++                ? 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
++                : 'bg-neutral-100 text-neutral-500 dark:bg-neutral-900'
++          }`}
++          title={conf === 'high' ? 'learned sensitivity + a reading today' : conf === 'medium' ? 'meals logged, prior sensitivity' : 'nothing logged yet'}
++        >
++          {conf.toUpperCase()} CONFIDENCE
++        </span>
++      </div>
++
++      <p className="text-sm leading-relaxed text-neutral-700 dark:text-neutral-300">{summary}</p>
++
++      <div className="mt-3">
++        <ResponsiveContainer width="100%" height={210}>
++          <ComposedChart data={rows} margin={{ top: 8, right: 12, left: -8, bottom: 0 }}>
++            <ReferenceArea y1={70} y2={140} fill="#16b077" fillOpacity={0.06} />
++            <ReferenceLine
++              y={140}
++              stroke="#f59e0b"
++              strokeDasharray="4 4"
++              strokeOpacity={0.6}
++              label={{ value: 'target ceiling 140', position: 'insideTopRight', fontSize: 10, fill: '#b45309' }}
++            />
++            <ReferenceLine x={inputs.now} stroke="#94a3b8" strokeDasharray="3 3" label={{ value: 'now', position: 'top', fontSize: 10, fill: '#64748b' }} />
++            <XAxis
++              dataKey="t"
++              type="number"
++              domain={[axisStart, axisEnd]}
++              ticks={hourTicks}
++              tickFormatter={(t: number) => istAxisHour(t)}
++              tick={{ fontSize: 11, fill: '#888' }}
++            />
++            <YAxis domain={[60, 220]} tick={{ fontSize: 11, fill: '#888' }} />
++            <Tooltip content={<OutlookTooltip />} cursor={{ stroke: '#ccc', strokeDasharray: '3 3' }} />
++            <Area type="monotone" dataKey="band" stroke="none" fill="#3fcb93" fillOpacity={0.18} isAnimationActive={false} />
++            <Line type="monotone" dataKey="mid" stroke="#16b077" strokeWidth={2} dot={false} isAnimationActive={false} />
++            {extraWalk && (
++              <Line type="monotone" dataKey="whatIfMid" stroke="#0ea5e9" strokeWidth={2} strokeDasharray="5 4" dot={false} isAnimationActive={false} />
++            )}
++            <Line
++              type="monotone"
++              dataKey="reading"
++              stroke="none"
++              dot={{ r: 3.5, fill: '#f59e0b', stroke: '#f59e0b' }}
++              connectNulls={false}
++              isAnimationActive={false}
++            />
++          </ComposedChart>
++        </ResponsiveContainer>
++      </div>
++
++      {/* Drivers — plain words, the exact inputs behind the curve. */}
++      <div className="mt-2 flex flex-wrap gap-1.5">
++        {base.meals.map((m, i) => (
++          <span
++            key={`m-${i}`}
++            className="rounded-full border border-brand-200 bg-brand-50 px-2.5 py-1 text-[11px] text-brand-800 dark:border-brand-800 dark:bg-brand-950/40 dark:text-brand-300"
++            title={`estimate +${Math.round(m.deltaMgDl)} mg/dL · peaks ~${istClock(m.at + m.timeToPeakMin * 60_000)}${m.countedActivityMin ? ` · ${m.countedActivityMin} min activity counted` : ''}`}
++          >
++            {m.name} · {Math.round(m.carbsG)} g carbs · {istClock(m.at)}
++          </span>
++        ))}
++        {base.activities.map((a, i) => (
++          <span
++            key={`a-${i}`}
++            className="rounded-full border border-sky-200 bg-sky-50 px-2.5 py-1 text-[11px] text-sky-800 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-300"
++            title={a.standalone ? 'lowers your baseline for a while after it ends' : 'counted against the meal before it'}
++          >
++            {activityLabel(a.type)} {Math.round(a.minutes)} min · {istClock(a.at)}
++          </span>
++        ))}
++        {inputs.sleepHoursPrior != null && (
++          <span className="rounded-full border border-neutral-200 bg-neutral-50 px-2.5 py-1 text-[11px] text-neutral-600 dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-400">
++            {inputs.sleepHoursPrior} h sleep
++          </span>
++        )}
++        {inputs.latestReading && (
++          <span
++            className="rounded-full border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
++            title="the curve is anchored to this reading"
++          >
++            reading {Math.round(inputs.latestReading.value)} mg/dL · {istClock(inputs.latestReading.at)}
++          </span>
++        )}
++        {base.meals.length === 0 && base.activities.length === 0 && (
++          <span className="text-[11px] text-neutral-400">nothing logged yet today</span>
++        )}
++      </div>
++
++      {/* Check nudge + what-if. */}
++      <div className="mt-3 flex flex-wrap items-center gap-3 border-t border-neutral-100 pt-3 dark:border-neutral-900">
++        {base.suggestCheckAt != null ? (
++          <p className="text-xs text-neutral-600 dark:text-neutral-400">
++            Good moment to confirm with a reading: <strong>around {istClock(base.suggestCheckAt)}</strong>
++            {' '}· <Link href="/glucose" className="font-medium text-brand-600 hover:underline">log a reading</Link>
++          </p>
++        ) : (
++          <p className="text-xs text-neutral-400">
++            No check needed right now — the curve says steady.
++          </p>
++        )}
++        <button
++          type="button"
++          onClick={() => setExtraWalk((v) => !v)}
++          aria-pressed={extraWalk}
++          className={`ml-auto rounded-full border px-3 py-1.5 text-xs font-medium transition ${
++            extraWalk
++              ? 'border-sky-500 bg-sky-50 text-sky-700 dark:border-sky-500 dark:bg-sky-950/40 dark:text-sky-300'
++              : 'border-neutral-200 text-neutral-600 hover:border-sky-300 dark:border-neutral-700 dark:text-neutral-300'
++          }`}
++        >
++          {extraWalk ? 'what-if shown' : '+ what if I walk 15 min now?'}
++        </button>
++      </div>
++      {extraWalk && walkDelta !== 0 && (
++        <p className="mt-1 text-xs text-sky-700 dark:text-sky-300">
++          15 minutes of walking now: roughly {walkDelta > 0 ? '+' : '−'}{Math.abs(walkDelta)} mg/dL
++          {' '}off the next 2 hours ({wiRange ? `${Math.round(wiRange.low)}–${Math.round(wiRange.high)}` : ''} vs {Math.round(range.low)}–{Math.round(range.high)} mg/dL).
++        </p>
++      )}
++
++      <p className="mt-2 text-[11px] leading-relaxed text-neutral-400 dark:text-neutral-500">
++        {base.basis}. Educational estimate — not medical advice; confirm with a reading before acting on it.
++      </p>
++    </section>
++  );
++}
++
++/** The one-sentence plain-English summary shown above the chart. */
++function buildSummary(inputs: OutlookInputs, out: TodayOutlook, totalActivityMin: number): string {
++  const meals = out.meals;
++  const r = out.next2h;
++  const band = `${Math.round(r.low)}–${Math.round(r.high)} mg/dL`;
++  if (meals.length === 0 && totalActivityMin === 0) {
++    return 'Nothing logged yet today. Log a meal or a walk and this becomes your expected glucose range for the rest of the day.';
++  }
++  const mealPart =
++    meals.length === 0
++      ? 'no meals logged yet'
++      : meals.length === 1
++        ? 'one meal logged'
++        : `${meals.length} meals logged`;
++  const movePart =
++    totalActivityMin === 0
++      ? 'no movement logged yet'
++      : `${totalActivityMin} minutes of movement today`;
++  const anchorPart = out.anchored ? ', anchored to your latest reading' : '';
++  return `With ${mealPart} and ${movePart}${anchorPart}, your glucose is likely ${band} over the next 2 hours.`;
++}
++
++function OutlookTooltip({
++  active, payload,
++}: {
++  active?: boolean;
++  payload?: { payload: { t: number; mid: number; band: [number, number]; reading?: number; whatIfMid?: number } }[];
++}) {
++  if (!active || !payload?.length) return null;
++  const p = payload[0]!.payload;
++  return (
++    <div className="max-w-[240px] rounded-lg border border-neutral-700 bg-neutral-900/95 px-3 py-2 text-xs text-white shadow-lg">
++      <p className="font-medium">{istClock(p.t)} · likely {Math.round(p.mid)} mg/dL</p>
++      <p className="mt-0.5 text-neutral-400">range {Math.round(p.band[0])}–{Math.round(p.band[1])} mg/dL (estimate)</p>
++      {p.reading !== undefined && (
++        <p className="mt-0.5 text-amber-400">your reading: {Math.round(p.reading)} mg/dL</p>
++      )}
++      {p.whatIfMid !== undefined && (
++        <p className="mt-0.5 text-sky-400">with the walk: ~{Math.round(p.whatIfMid)} mg/dL</p>
++      )}
++    </div>
++  );
++}
+diff --git a/packages/engine/src/index.ts b/packages/engine/src/index.ts
+index 9e51e84..febc47a 100644
+--- a/packages/engine/src/index.ts
++++ b/packages/engine/src/index.ts
+@@ -11,6 +11,7 @@ export * from './glucose';
+ export * from './scoring';
+ export * from './healthScore';
+ export * from './forecast';
++export * from './todayOutlook';
+ export * from './insights';
+ export * from './coach';
+ export * from './units';
+diff --git a/packages/engine/src/todayOutlook.test.ts b/packages/engine/src/todayOutlook.test.ts
+new file mode 100644
+index 0000000..b9fa2e2
+--- /dev/null
++++ b/packages/engine/src/todayOutlook.test.ts
+@@ -0,0 +1,164 @@
++// Unit tests for buildTodayOutlook — the intraday glucose estimate.
++//
++// Times are chosen so the time-of-day factor inside estimateGlucoseSpike
++// stays neutral (hours 10–17 local): no dawn-phenomenon or evening bump,
++// so the numbers below depend only on the mechanics under test.
++import { describe, expect, it } from 'vitest';
++import { buildTodayOutlook, type OutlookMeal, type TodayOutlookInput } from './todayOutlook';
++import type { UserProfile } from './types';
++import { priorSensitivity } from './prior';
++
++const HOUR = 3_600_000;
++
++const profile: UserProfile = {
++  age: 45,
++  gender: 'other',
++  heightCm: 170,
++  weightKg: 72,
++  fastingGlucose: 105,
++  activityLevel: 'light',
++  region: 'global',
++};
++
++const dayStart = Date.UTC(2026, 5, 10); // a fixed IST day boundary input
++const now = dayStart + 14 * HOUR; // 14:00
++
++function makeInput(over: Partial<TodayOutlookInput> = {}): TodayOutlookInput {
++  return {
++    profile,
++    sensitivity: priorSensitivity(profile),
++    isPrior: true,
++    meals: [],
++    activities: [],
++    now,
++    dayStart,
++    ...over,
++  };
++}
++
++function midAt(out: ReturnType<typeof buildTodayOutlook>, t: number): number {
++  let best = out.points[0]!;
++  for (const p of out.points) {
++    if (Math.abs(p.t - t) < Math.abs(best.t - t)) best = p;
++  }
++  return best.mid;
++}
++
++describe('buildTodayOutlook', () => {
++  it('returns a flat curve at the fasting baseline when nothing is logged', () => {
++    const out = buildTodayOutlook(makeInput());
++    expect(out.points.length).toBeGreaterThan(20);
++    expect(out.confidence).toBe('low');
++    expect(out.anchored).toBe(false);
++    expect(out.peak?.mid).toBeCloseTo(out.baseline, 0);
++    expect(out.suggestCheckAt).toBeNull();
++    for (const p of out.points) {
++      expect(p.mid).toBeCloseTo(profile.fastingGlucose ?? 0, 0);
++      expect(p.low).toBeLessThan(p.mid);
++      expect(p.high).toBeGreaterThan(p.mid);
++    }
++  });
++
++  it('rises after a meal and comes back down', () => {
++    const meal: OutlookMeal = { name: 'Idli + sambar', at: dayStart + 11 * HOUR, carbsG: 60, gi: 60 };
++    const out = buildTodayOutlook(makeInput({ meals: [meal] }));
++    const before = midAt(out, dayStart + 10 * HOUR);
++    const mealRow = out.meals[0]!;
++    const peakT = meal.at + mealRow.timeToPeakMin * 60_000;
++    const atPeak = midAt(out, peakT);
++    const after = midAt(out, peakT + 3 * HOUR);
++    expect(atPeak).toBeGreaterThan(before + 10);
++    expect(after).toBeLessThan(atPeak);
++    expect(out.confidence).toBe('medium');
++    expect(mealRow.deltaMgDl).toBeGreaterThan(0);
++  });
++
++  it('a walk within 2 h after the meal lowers the predicted peak', () => {
++    const meal: OutlookMeal = { name: 'Rice + dal', at: dayStart + 11 * HOUR, carbsG: 60, gi: 60 };
++    const noWalk = buildTodayOutlook(makeInput({ meals: [meal] }));
++    const withWalk = buildTodayOutlook(
++      makeInput({ meals: [meal], activities: [{ type: 'walk', at: meal.at + 20 * 60_000, minutes: 30 }] }),
++    );
++    const peakNo = noWalk.meals[0]!.deltaMgDl;
++    const peakWalk = withWalk.meals[0]!.deltaMgDl;
++    expect(peakWalk).toBeLessThan(peakNo);
++    expect(withWalk.meals[0]!.countedActivityMin).toBe(30);
++    // The walk sits inside the meal window, so it must NOT also dip the baseline.
++    expect(withWalk.activities[0]!.standalone).toBe(false);
++  });
++
++  it('a walk outside any meal window dips the curve after it ends', () => {
++    const walk = { type: 'walk', at: dayStart + 8 * HOUR, minutes: 40 };
++    const out = buildTodayOutlook(makeInput({ activities: [walk] }));
++    expect(out.activities[0]!.standalone).toBe(true);
++    const before = midAt(out, walk.at);
++    const after = midAt(out, walk.at + walk.minutes * 60_000 + 45 * 60_000);
++    expect(after).toBeLessThan(before);
++    expect(before).toBeCloseTo(out.baseline, 0);
++  });
++
++  it('anchors to today’s reading and reports the offset', () => {
++    const meal: OutlookMeal = { name: 'Dosa', at: dayStart + 11 * HOUR, carbsG: 45, gi: 66 };
++    const reading = { at: dayStart + 12 * HOUR, value: 150 };
++    const out = buildTodayOutlook(makeInput({ meals: [meal], latestReading: reading, isPrior: false }));
++    expect(out.anchored).toBe(true);
++    expect(out.confidence).toBe('high');
++    expect(out.anchorOffsetMgDl).toBeGreaterThan(0);
++    expect(midAt(out, reading.at)).toBeCloseTo(150, 0);
++  });
++
++  it('never lets a wild reading move the curve by more than 60 mg/dL', () => {
++    const reading = { at: now - 30 * 60_000, value: 400 };
++    const out = buildTodayOutlook(makeInput({ latestReading: reading }));
++    expect(Math.abs(out.anchorOffsetMgDl)).toBeLessThanOrEqual(60);
++  });
++
++  it('nudges a check at the peak of a meaningful upcoming meal', () => {
++    const mealAt = now - 30 * 60_000; // just eaten
++    const meal: OutlookMeal = { name: 'Chapati + sabzi', at: mealAt, carbsG: 55, gi: 55 };
++    const out = buildTodayOutlook(makeInput({ meals: [meal] }));
++    const mealRow = out.meals[0]!;
++    expect(out.suggestCheckAt).toBe(mealAt + mealRow.timeToPeakMin * 60_000);
++  });
++
++  it('does not nudge when the only meal peaked long ago', () => {
++    const meal: OutlookMeal = { name: 'Poha', at: dayStart + 7 * HOUR, carbsG: 40, gi: 60 };
++    const out = buildTodayOutlook(makeInput({ meals: [meal] }));
++    expect(out.suggestCheckAt).toBeNull();
++  });
++
++  it('widens the band into the future and with the prior sensitivity', () => {
++    const meal: OutlookMeal = { name: 'Rice', at: dayStart + 11 * HOUR, carbsG: 70, gi: 70 };
++    const priorOut = buildTodayOutlook(makeInput({ meals: [meal] }));
++    const learnedOut = buildTodayOutlook(
++      makeInput({ meals: [meal], sensitivity: 1.0, isPrior: false }),
++    );
++    const widthAt = (o: ReturnType<typeof buildTodayOutlook>, t: number) => {
++      const p = o.points.find((x) => x.t === t)!;
++      return p.high - p.low;
++    };
++    const far = now + 3 * HOUR;
++    expect(widthAt(priorOut, far)).toBeGreaterThan(widthAt(priorOut, now));
++    expect(widthAt(priorOut, far)).toBeGreaterThan(widthAt(learnedOut, far));
++  });
++
++  it('the what-if walk lowers the rest of the day', () => {
++    const plain = buildTodayOutlook(makeInput());
++    const withWalk = buildTodayOutlook(makeInput({ extraWalkMin: 30 }));
++    const later = now + 90 * 60_000;
++    expect(midAt(withWalk, later)).toBeLessThan(midAt(plain, later));
++  });
++
++  it('clamps the curve into a physiological range', () => {
++    const out = buildTodayOutlook(
++      makeInput({
++        profile: { ...profile, fastingGlucose: 380 },
++        meals: [{ name: 'Big meal', at: now, carbsG: 150, gi: 90 }],
++      }),
++    );
++    for (const p of out.points) {
++      expect(p.mid).toBeLessThanOrEqual(400);
++      expect(p.mid).toBeGreaterThanOrEqual(60);
++    }
++  });
++});
+diff --git a/packages/engine/src/todayOutlook.ts b/packages/engine/src/todayOutlook.ts
+new file mode 100644
+index 0000000..058797f
+--- /dev/null
++++ b/packages/engine/src/todayOutlook.ts
+@@ -0,0 +1,333 @@
++// Today's glucose outlook — an intraday estimate, not a measurement.
++//
++// buildTodayOutlook combines TODAY's logged meals, activity and (optionally) a
++// recent reading into one expected glucose curve for the rest of the IST day:
++//   baseline + Σ meal spikes (estimateGlucoseSpike per meal, activity-aware)
++//            + Σ standalone activity dips (walks/exercise not tied to a meal)
++//            ± an anchor offset if the user logged a reading today.
++// Every point carries an uncertainty band that widens with the meal stack,
++// with distance into the future, and when the sensitivity is still the
++// population prior rather than the user's own fit.
++//
++// Deterministic and pure: same inputs → same curve, no I/O, no randomness.
++// Educational / heuristic — NOT a clinical prediction, never a dosing input.
++
++import type { UserProfile } from './types';
++import { estimateGlucoseSpike } from './glucose';
++import { clamp } from './nutrition';
++
++export interface OutlookMeal {
++  /** display name, e.g. "Idli + sambar" */
++  name: string;
++  /** epoch ms when the meal was eaten */
++  at: number;
++  /** total carbs in grams */
++  carbsG: number;
++  /** carb-weighted glycemic index of the meal (0-100) */
++  gi: number;
++}
++
++export interface OutlookActivity {
++  /** walk | yoga | strength | run | ... */
++  type: string;
++  /** epoch ms when the activity started */
++  at: number;
++  /** duration in minutes */
++  minutes: number;
++}
++
++export interface TodayOutlookInput {
++  profile: UserProfile;
++  /** sensitivity, mg/dL per gram of carb (learned or prior) */
++  sensitivity: number;
++  /** true when the sensitivity is still the population prior */
++  isPrior: boolean;
++  /** today's meals, oldest first */
++  meals: OutlookMeal[];
++  /** today's activities, oldest first */
++  activities: OutlookActivity[];
++  /** hours slept the prior night, if known */
++  sleepHoursPrior?: number;
++  /** latest glucose reading today (mg/dL), used to anchor the curve */
++  latestReading?: { at: number; value: number } | null;
++  /** anchor "now" (epoch ms) */
++  now: number;
++  /** start of the IST day (epoch ms), from istDayBounds */
++  dayStart: number;
++  /** what-if: extra minutes of walking starting at `now` */
++  extraWalkMin?: number;
++}
++
++export interface OutlookPoint {
++  /** epoch ms */
++  t: number;
++  /** expected glucose, mg/dL */
++  mid: number;
++  /** band lower bound */
++  low: number;
++  /** band upper bound */
++  high: number;
++}
++
++export interface OutlookMealResult {
++  name: string;
++  at: number;
++  carbsG: number;
++  gi: number;
++  /** predicted rise above baseline for this meal, mg/dL */
++  deltaMgDl: number;
++  /** minutes from the meal to its predicted peak */
++  timeToPeakMin: number;
++  /** minutes of activity within 2 h after the meal (already discounted) */
++  countedActivityMin: number;
++}
++
++export interface OutlookActivityResult {
++  type: string;
++  at: number;
++  minutes: number;
++  /** false when the activity fell within 2 h of a meal (its effect is already
++   *  inside that meal's spike, so it is NOT applied again to the baseline) */
++  standalone: boolean;
++}
++
++export interface TodayOutlook {
++  /** 15-minute grid covering 05:00 IST to max(23:00 IST, now + 2 h) */
++  points: OutlookPoint[];
++  /** grid point nearest to `now` (null when now is outside the grid) */
++  current: OutlookPoint | null;
++  /** band over the next 2 hours */
++  next2h: { low: number; high: number };
++  /** highest expected point from now to the end of the day (null if none) */
++  peak: { at: number; mid: number } | null;
++  /** best single moment to confirm the model with a reading, if any */
++  suggestCheckAt: number | null;
++  meals: OutlookMealResult[];
++  activities: OutlookActivityResult[];
++  sleepHoursPrior?: number;
++  /** true when the curve was anchored to a real reading today */
++  anchored: boolean;
++  /** mg/dL the anchor shifted the curve by (0 when not anchored) */
++  anchorOffsetMgDl: number;
++  confidence: 'low' | 'medium' | 'high';
++  /** one-line basis, e.g. "2 meals · 2 activities · learned sensitivity" */
++  basis: string;
++  /** the curve's un-anchored starting level, mg/dL */
++  baseline: number;
++}
++
++const STEP_MS = 15 * 60_000;
++const DAY_MS = 86_400_000;
++const HOUR_MS = 3_600_000;
++
++/** Meals with at least this many carbs get a "check around <peak>" nudge. */
++const CHECK_NUDGE_MIN_CARBS = 20;
++
++/** Rise for 0..tPeak, exponential decay after; ~0 by tPeak + 4 h. */
++function mealShape(elapsedMin: number, tPeakMin: number): number {
++  if (elapsedMin < 0) return 0;
++  if (elapsedMin <= tPeakMin) return elapsedMin / Math.max(1, tPeakMin);
++  const decayMin = elapsedMin - tPeakMin;
++  if (decayMin > 240) return 0;
++  return Math.exp(-decayMin / 75);
++}
++
++/**
++ * Standalone activity dip: ramps in 15 min after the activity ENDS, holds
++ * ~30 min, then fades. Muscle glucose uptake keeps working after movement
++ * stops, so the effect outlasts the activity itself.
++ */
++function activityShape(elapsedSinceEndMin: number): number {
++  if (elapsedSinceEndMin < 0) return 0;
++  if (elapsedSinceEndMin <= 15) return elapsedSinceEndMin / 15;
++  if (elapsedSinceEndMin <= 45) return 1;
++  return Math.exp(-(elapsedSinceEndMin - 45) / 40);
++}
++
++/** mg/dL a standalone activity can take off the curve (capped). */
++function activityMaxDrop(minutes: number): number {
++  return clamp(0.3 * minutes, 0, 28);
++}
++
++/** Predict the intraday glucose outlook. Pure & deterministic. */
++export function buildTodayOutlook(input: TodayOutlookInput): TodayOutlook {
++  const { profile, sensitivity, isPrior, now, dayStart } = input;
++  const meals = [...(input.meals ?? [])].sort((a, b) => a.at - b.at);
++  const activities = [...(input.activities ?? [])].sort((a, b) => a.at - b.at);
++  const extraWalkMin = Math.max(0, Math.min(240, input.extraWalkMin ?? 0));
++
++  // --- 1. Per-meal spikes (activity-aware, time-of-day aware). -------------
++  const mealResults: OutlookMealResult[] = meals.map((m) => {
++    const activityAfterMin = activities
++      .filter((a) => a.at >= m.at && a.at <= m.at + 2 * HOUR_MS)
++      .reduce((s, a) => s + a.minutes, 0);
++    const spike = estimateGlucoseSpike({
++      carbsG: m.carbsG,
++      gi: m.gi,
++      sensitivity,
++      activityAfterMin,
++      sleepHoursPrior: input.sleepHoursPrior,
++      mealAt: m.at,
++    });
++    return {
++      name: m.name,
++      at: m.at,
++      carbsG: m.carbsG,
++      gi: m.gi,
++      deltaMgDl: spike.deltaMgDl,
++      timeToPeakMin: spike.timeToPeakMin,
++      countedActivityMin: activityAfterMin,
++    };
++  });
++
++  // --- 2. Standalone activities (not within 2 h after any meal). -----------
++  const standaloneFlags = activities.map(
++    (a) => !meals.some((m) => a.at >= m.at && a.at <= m.at + 2 * HOUR_MS),
++  );
++  const activityResults: OutlookActivityResult[] = activities.map((a, i) => ({
++    type: a.type,
++    at: a.at,
++    minutes: a.minutes,
++    standalone: standaloneFlags[i] ?? false,
++  }));
++
++  // A what-if walk always counts as standalone (it starts "now").
++  const whatIfWalk =
++    extraWalkMin > 0
++      ? { at: now, minutes: extraWalkMin }
++      : null;
++
++  // --- 3. Baseline + curve evaluation on a 15-minute grid. -----------------
++  const baseline =
++    profile.fastingGlucose != null && profile.fastingGlucose > 0
++      ? profile.fastingGlucose
++      : profile.diabetic
++        ? 125
++        : 100;
++
++  const gridStart = dayStart + 5 * HOUR_MS; // 05:00 IST
++  const gridEnd = Math.max(dayStart + 23 * HOUR_MS, now + 2 * HOUR_MS);
++  const times: number[] = [];
++  for (let t = gridStart; t <= gridEnd; t += STEP_MS) times.push(t);
++  if (times.length === 0) times.push(gridStart);
++
++  const rawAt = (t: number): number => {
++    let v = baseline;
++    for (const m of mealResults) {
++      v += m.deltaMgDl * mealShape((t - m.at) / 60_000, m.timeToPeakMin);
++    }
++    for (let i = 0; i < activities.length; i += 1) {
++      if (!standaloneFlags[i]) continue;
++      const a = activities[i];
++      if (!a) continue;
++      const endMin = (t - (a.at + a.minutes * 60_000)) / 60_000;
++      v -= activityMaxDrop(a.minutes) * activityShape(endMin);
++    }
++    if (whatIfWalk) {
++      const endMin = (t - (whatIfWalk.at + whatIfWalk.minutes * 60_000)) / 60_000;
++      v -= activityMaxDrop(whatIfWalk.minutes) * activityShape(endMin);
++    }
++    return v;
++  };
++
++  // --- 4. Anchor to today's latest reading (calibration offset). -----------
++  const reading = input.latestReading ?? null;
++  let anchored = false;
++  let anchorOffset = 0;
++  if (reading && Number.isFinite(reading.value) && reading.at >= dayStart && reading.at <= now) {
++    const residual = reading.value - rawAt(reading.at);
++    // A reading can only move the curve so far — it calibrates, it does not
++    // replace the model. Huge residuals usually mean stale data, not physics.
++    anchorOffset = clamp(residual, -60, 60);
++    anchored = true;
++  }
++
++  const valueAt = (t: number): number => clamp(rawAt(t) + anchorOffset, 60, 400);
++
++  // --- 5. Points + uncertainty band. ---------------------------------------
++  const points: OutlookPoint[] = times.map((t) => {
++    const mid = valueAt(t);
++    const mealStack = mealResults.reduce(
++      (s, m) => s + m.deltaMgDl * mealShape((t - m.at) / 60_000, m.timeToPeakMin),
++      0,
++    );
++    const futureHours = clamp((t - now) / HOUR_MS, 0, 3);
++    let half = 9 + 0.16 * mealStack + (isPrior ? 7 : 0) + 5 * futureHours;
++    half = clamp(half, 9, 45);
++    return {
++      t,
++      mid: Math.round(mid),
++      low: Math.round(mid - half),
++      high: Math.round(mid + half),
++    };
++  });
++
++  // --- 6. Current / next-2h / peak / check nudge. --------------------------
++  let current: OutlookPoint | null = null;
++  let bestDist = Infinity;
++  for (const p of points) {
++    const d = Math.abs(p.t - now);
++    if (d < bestDist) {
++      bestDist = d;
++      current = p;
++    }
++  }
++
++  const future = points.filter((p) => p.t >= now - STEP_MS);
++  const window2h = points.filter((p) => p.t >= now && p.t <= now + 2 * HOUR_MS);
++  const bandSrc = window2h.length > 0 ? window2h : (future.length > 0 ? future.slice(0, 1) : points.slice(-1));
++  const next2h = bandSrc.length
++    ? {
++        low: Math.min(...bandSrc.map((p) => p.low)),
++        high: Math.max(...bandSrc.map((p) => p.high)),
++      }
++    : { low: 0, high: 0 };
++
++  let peak: { at: number; mid: number } | null = null;
++  for (const p of future) {
++    if (!peak || p.mid > peak.mid) peak = { at: p.t, mid: p.mid };
++  }
++
++  // Check nudge: the nearest upcoming (or just-passed) peak of a meaningful meal.
++  let suggestCheckAt: number | null = null;
++  for (const m of mealResults) {
++    if (m.carbsG < CHECK_NUDGE_MIN_CARBS) continue;
++    const peakAt = m.at + m.timeToPeakMin * 60_000;
++    if (peakAt < now - 15 * 60_000) continue; // peaked long ago — no point nudging
++    if (peakAt > gridEnd) continue;
++    if (suggestCheckAt === null || peakAt < suggestCheckAt) suggestCheckAt = peakAt;
++  }
++
++  // --- 7. Confidence + basis. ----------------------------------------------
++  const hasReading = anchored;
++  const confidence: TodayOutlook['confidence'] =
++    !isPrior && hasReading && meals.length > 0
++      ? 'high'
++      : meals.length > 0
++        ? 'medium'
++        : 'low';
++
++  const basis =
++    `${meals.length} meal${meals.length === 1 ? '' : 's'} · ` +
++    `${activities.length} activit${activities.length === 1 ? 'y' : 'ies'} · ` +
++    `sensitivity ${sensitivity.toFixed(2)} mg/dL per g carb ` +
++    `(${isPrior ? 'population prior' : 'learned from your pairs'})`;
++
++  return {
++    points,
++    current,
++    next2h,
++    peak,
++    suggestCheckAt,
++    meals: mealResults,
++    activities: activityResults,
++    sleepHoursPrior: input.sleepHoursPrior,
++    anchored,
++    anchorOffsetMgDl: Math.round(anchorOffset),
++    confidence,
++    basis,
++    baseline: Math.round(baseline + anchorOffset),
++  };
++}
++
++export { STEP_MS as OUTLOOK_STEP_MS, DAY_MS as OUTLOOK_DAY_MS };

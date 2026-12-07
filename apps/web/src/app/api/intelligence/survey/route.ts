@@ -35,7 +35,7 @@ function strListIn(v: unknown, vocab: readonly string[]): string[] | undefined {
 }
 
 /** Whitelist-validate an arbitrary payload down to a safe SurveyAnswers. */
-export function sanitizeSurveyAnswers(payload: unknown): SurveyAnswers {
+function sanitizeSurveyAnswers(payload: unknown): SurveyAnswers {
   const p = (payload ?? {}) as Record<string, unknown>;
   const out: SurveyAnswers = {};
   const diet = inEnum(p.dietPattern, DIET);
