@@ -4,6 +4,8 @@ import { authOptions } from '@/lib/auth';
 import { loadDashboardData } from '@/lib/engine-service';
 import AppShell from '@/components/AppShell';
 import { ForecastChart } from '@/components/dashboard/Charts';
+import TodayOutlookCard from '@/components/dashboard/TodayOutlookCard';
+import TestingPlanCard from '@/components/dashboard/TestingPlanCard';
 
 export default async function PredictPage() {
   const session = await getServerSession(authOptions);
@@ -22,6 +24,15 @@ export default async function PredictPage() {
       <div className="mx-auto max-w-5xl">
         <h1 className="text-2xl font-semibold tracking-tight">Prediction Engine</h1>
         <p className="mt-1 text-sm text-amber-600">⚠️ Educational forecasts, not medical predictions.</p>
+
+        {/* P9-b: the intraday half of the page — today's expected range from
+            meals + movement, before the 30-day trend charts below.
+            P9-c: the testing plan underneath it — when a reading is worth
+            taking, and what to spend on which rung of the ladder. */}
+        <div className="mt-4">
+          <TodayOutlookCard />
+          <TestingPlanCard />
+        </div>
 
         <div className="mt-4 grid gap-4 lg:grid-cols-2">
           <div className="rounded-2xl border border-neutral-200 p-5 dark:border-neutral-800">

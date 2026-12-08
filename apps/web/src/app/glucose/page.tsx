@@ -9,6 +9,7 @@ import CheckInCard from '@/components/CheckInCard';
 import { getPendingCheckIns } from '@/lib/pairing';
 import { evaluateGlucoseGuard } from '@mi/engine';
 import GlucoseGuardBanner from '@/components/GlucoseGuardBanner';
+import TestingPlanCard from '@/components/dashboard/TestingPlanCard';
 
 export default async function GlucosePage() {
   const session = await getServerSession(authOptions);
@@ -68,6 +69,11 @@ export default async function GlucosePage() {
           <CheckInCard pending={pendingCheckIns} sampleSize={sampleSize} isPrior={isPrior} />
           <GlucoseLogger />
         </div>
+
+        {/* P9-c: the adaptive testing plan sits right under the logger on
+            purpose — the page that takes readings is where "you can skip the
+            next one" saves the most fingertips and ₹23 notes. */}
+        <TestingPlanCard />
       </div>
     </AppShell>
   );

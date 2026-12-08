@@ -11,6 +11,8 @@ export * from './glucose';
 export * from './scoring';
 export * from './healthScore';
 export * from './forecast';
+export * from './todayOutlook';
+export * from './testingStrategy';
 export * from './insights';
 export * from './coach';
 export * from './units';

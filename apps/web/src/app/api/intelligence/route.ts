@@ -169,7 +169,7 @@ export async function GET() {
         kcal: e.kcal,
         carbsG: e.carbsG,
         proteinG: e.proteinG,
-        fiberG: null,
+        fiberG: undefined,
         loggedAt: e.loggedAt.toISOString(),
       })),
       activity: activity.map((a) => ({ type: a.type, durationMin: a.durationMin, at: a.at.toISOString() })),

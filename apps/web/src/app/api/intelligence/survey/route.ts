@@ -19,7 +19,7 @@ const SLEEPQ = ['good', 'disturbed', 'poor'] as const;
 const MENOPAUSE = ['pre', 'peri', 'post', 'na'] as const;
 const GOAL = ['sugar', 'weight', 'cholesterol', 'energy', 'fitness'] as const;
 
-function inEnum<T extends readonly string[]>(v: unknown, list: T): v | undefined {
+function inEnum<T extends readonly string[]>(v: unknown, list: T): T[number] | undefined {
   return typeof v === 'string' && (list as readonly string[]).includes(v) ? (v as T[number]) : undefined;
 }
 

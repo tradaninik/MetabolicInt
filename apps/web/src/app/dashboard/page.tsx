@@ -12,6 +12,8 @@ import WhyHighCard from '@/components/dashboard/WhyHighCard';
 import MetabolicTimeline from '@/components/dashboard/MetabolicTimeline';
 import SuggestionsCard from '@/components/dashboard/SuggestionsCard';
 import { WeightForecastChart } from '@/components/dashboard/Charts';
+import TodayOutlookCard from '@/components/dashboard/TodayOutlookCard';
+import TestingPlanCard from '@/components/dashboard/TestingPlanCard';
 import { REGION_LABELS } from '@mi/food-db';
 import { getPendingCheckIns } from '@/lib/pairing';
 import CheckInCard from '@/components/CheckInCard';
@@ -84,6 +86,18 @@ export default async function DashboardPage() {
         <CheckInCard pending={pendingCheckIns} sampleSize={data.sampleSize} isPrior={data.isPrior} />
 
         <QuickAdd />
+
+        {/* P9-b: today's outlook — the prediction dashboard card. Meals, walks,
+            exercise, sleep and the latest reading become one expected RANGE
+            for the rest of the day, with the drivers named and a suggested
+            moment to confirm with a reading. Estimate, never a measurement. */}
+        <TodayOutlookCard />
+
+        {/* P9-c: adaptive testing — the action half of the outlook. Asks for a
+            reading only when it can change a decision (a possible low, a
+            runaway high, model drift, or teaching the app your carb
+            response), and shows the tiered ladder with the India cost math. */}
+        <TestingPlanCard />
 
         {/* Six metric cards (dashboard revamp item 2): every "usual" is the
             user's own history, every card carries its source/updated stamp. */}
