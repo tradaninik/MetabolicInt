@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import AppShell from '@/components/AppShell';
 import { useAyurvedaEnabled } from '@/lib/ayurveda-prefs';
+import { signOut, useSession } from 'next-auth/react';
 
 interface TargetPair {
   low: number;
@@ -51,6 +52,8 @@ export default function SettingsPage() {
   const [msg, setMsg] = useState<string | null>(null);
   // S2-B5 off-switch — device-local preference (no schema change).
   const [ayurvedaOn, setAyurvedaOn] = useAyurvedaEnabled();
+  // S-2: shown in the Account card below.
+  const { data: session } = useSession();
 
   useEffect(() => {
     fetch('/api/settings')
@@ -221,6 +224,25 @@ export default function SettingsPage() {
             This preference lives on this device only (like your daily plan ticks). Your Know Your Body
             answers and assessment history always remain visible under Know Your Body.
           </p>
+        </div>
+
+        {/* Logout reachable on every screen size. The sidebar account block
+            is pinned at the bottom of a scrolling nav, but Settings is the
+            guaranteed, conventional spot for a Log out — nothing depends on
+            viewport height or nav length here. */}
+        <div className="mt-4 rounded-2xl border border-neutral-200 p-5 dark:border-neutral-800">
+          <h2 className="text-lg font-semibold">Account</h2>
+          <p className="mt-1 text-sm text-neutral-500">
+            Signed in as {session?.user?.email ?? 'your account'}. Logging out does not delete
+            any of your data - you can sign back in anytime.
+          </p>
+          <button
+            type="button"
+            onClick={() => signOut({ callbackUrl: '/' })}
+            className="mt-3 inline-block min-h-[44px] rounded-lg border border-red-200 px-4 py-2 text-sm font-medium text-red-600 hover:bg-red-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600 dark:border-red-900 dark:text-red-400 dark:hover:bg-red-950/40"
+          >
+            Log out
+          </button>
         </div>
       </div>
     </AppShell>

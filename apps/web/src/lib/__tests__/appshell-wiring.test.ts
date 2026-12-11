@@ -77,3 +77,40 @@ describe('AppShell wiring (S-1): every authed page renders the app shell', () =>
     }
   });
 });
+
+// S-2 - logout reachability.
+//
+// Regression guard for the bug where the desktop sidebar grew to 18 nav
+// items while the aside stayed h-screen with no internal scroll: the email +
+// "Sign out" block at the bottom of the sidebar slid below the fold on
+// ordinary laptop viewports, so from the user's point of view logout had
+// "been removed" - it was there, just unreachable. The nav must scroll
+// internally (min-h-0 + overflow-y-auto) so the account block stays pinned
+// and visible, and Settings must carry a conventional Log out button that
+// depends on neither viewport height nor nav length.
+describe('Logout reachability (S-2): sign out is visible on every screen size', () => {
+  const COMPONENTS = join(__dirname, '..', '..', '..', 'src', 'components');
+
+  it('sidebar nav scrolls internally, so the account block can never be pushed off-screen', () => {
+    const shell = readFileSync(join(COMPONENTS, 'AppShell.tsx'), 'utf8');
+    expect(shell, 'the aside is h-screen flex-col; without min-h-0 the nav refuses to shrink').toContain(
+      'min-h-0',
+    );
+    expect(shell, 'without overflow-y-auto a long nav pushes Sign out below the fold').toContain(
+      'overflow-y-auto',
+    );
+  });
+
+  it('AppShell keeps its three signOut actions (sidebar, mobile top bar, More sheet)', () => {
+    const shell = readFileSync(join(COMPONENTS, 'AppShell.tsx'), 'utf8');
+    const count = shell.match(/signOut\(\{ callbackUrl: '\/' \}\)/g)?.length ?? 0;
+    expect(count, 'a signOut surface was lost - logout must stay reachable on desktop AND mobile').toBeGreaterThanOrEqual(3);
+  });
+
+  it('Settings page carries a Log out button (the guaranteed spot)', () => {
+    const settings = readFileSync(join(WEB_ROOT, 'settings', 'page.tsx'), 'utf8');
+    expect(settings).toContain("signOut({ callbackUrl: '/' })");
+    expect(settings).toContain('Log out');
+    expect(settings).toContain('min-h-[44px]');
+  });
+});

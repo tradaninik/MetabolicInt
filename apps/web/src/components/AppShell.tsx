@@ -58,7 +58,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
             </span>
           </span>
         </Link>
-        <nav className="flex flex-1 flex-col gap-1">
+        <nav className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto">
           {NAV.map((n) => (
             <Link
               key={n.href}
@@ -77,7 +77,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           <div className="truncate text-neutral-500">{session?.user?.email}</div>
           <button
             onClick={() => signOut({ callbackUrl: '/' })}
-            className="mt-2 text-neutral-500 hover:text-neutral-900 dark:hover:text-white"
+            className="mt-2 min-h-[44px] w-full rounded-lg px-3 text-left text-sm text-neutral-600 hover:bg-neutral-200/60 hover:text-red-600 dark:text-neutral-300 dark:hover:bg-neutral-900 dark:hover:text-red-400"
           >
             Sign out
           </button>
